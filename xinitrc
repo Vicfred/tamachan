@@ -3,12 +3,9 @@
 # xim, then ibus then @im=ibus make ibus work on firefox,
 # chrome, telegram and the terminal.
 # CJK input
-if [ -x "$(command -v ibus-daemon)" ]; then
-    export GTK_IM_MODULE=ibus
-    export QT_IM_MODULE=ibus
-    export XMODIFIERS=@im=ibus
-    ibus-daemon -d -x -r -n awesome
-fi
+export GTK_IM_MODULE=ibus
+export QT_IM_MODULE=ibus
+export XMODIFIERS=@im=ibus
 
 # Turn on numlock
 if [ -x "$(command -v numlockx)" ]; then
@@ -47,11 +44,17 @@ fi
 #fi
 
 # Start window manager
-if [ -x "$(command -v awesome)" ]; then
-    exec dbus-run-session -- sh -lc '
-      pipewire &
-      wireplumber &
-      pipewire-pulse &
-      exec awesome
+if command -v awesome >/dev/null 2>&1; then
+    exec dbus-run-session -- sh -c '
+        # Start IBus inside the D-Bus session
+        if command -v ibus-daemon >/dev/null 2>&1; then
+            ibus-daemon -d -x -r -n awesome
+        fi
+
+        pipewire &
+        wireplumber &
+        pipewire-pulse &
+
+        exec awesome
     '
 fi
