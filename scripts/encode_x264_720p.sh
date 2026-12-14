@@ -1,239 +1,149 @@
 #!/usr/bin/env bash
+# encode_x264_720p.sh  •  H.264 / AVC with AAC-LC in MP4
+#
+# Run in the recordings directory. Each lowercase .mp4 file produces
+# a video and a plain-text metadata report under compressed_x264_720p/.
+# Originals and existing encodes stay untouched. Missing reports are rebuilt.
+# GPS coordinates and camera and lens serial numbers are retained when present.
+#
+# Requires Bash, GNU coreutils, awk, FFmpeg, FFprobe and ExifTool.
 set -euo pipefail
 IFS=$'\n\t'
 shopt -s nullglob
 
-# Run from the directory containing the original .mp4 recordings.
+script_start=$SECONDS
 printf 'Video directory: %s\n' "$PWD"
 
-# Record the script start time.
-script_start=$SECONDS
+# ── Video ───────────────────────────────────────────────────────────────────
 
-### ─── Configuration ──────────────────────────────────────────────────────────
-
-# Video codec:
+# Lower CRF generally improves fidelity and increases file size.
+# Compare values within one encoder. A slower setting spends more time
+# searching for efficient ways to encode the same source.
+#
+# The keyframe interval is measured in frames. A two-second target gives
+# 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
+# A variable frame rate makes the elapsed interval approximate.
 video_codec="libx264"
+crf=24
+preset="slow"
+gop_seconds=2
 
-# Quality / speed settings:
-crf=24            # x264 CRF: lower = better quality, larger files.
-                  # 16 = very high fidelity
-                  # 18 = higher fidelity
-                  # 20 = recommended default
-                  # 24 = smaller files
-                  # 40 = aggressive compression
-                  #
-preset="slow"     # The preset controls encoding speed.
-                  # Slower presets use more encoding effort.
-                  #
-                  # slower = slower, higher encoding effort
-                  # slow   = recommended default
-                  # medium = faster encoding
-                  #
-                  # CRF values are not equivalent between encoders.
-                  # Different presets can produce
-                  # different sizes at the same CRF.
-                  #
-gop_seconds=2     # Target maximum keyframe interval in seconds.
-                  # GOP is calculated automatically for each video.
-                  #
-                  # GOP = round(fps × gop_seconds)
-                  #
-                  #  24 fps =  48
-                  #  30 fps =  60
-                  #  60 fps = 120
-                  # 120 fps = 240
-                  #
-                  # Shorter GOP improves seeking.
-                  # Longer GOP may improve compression.
+# Common presets in order of increasing encoding effort
+# fast, medium, slow, slower, veryslow
 
-# Pixel format:
-pixel_format="yuv420p"
-                  # Available planar YUV pixel formats:
-                  #
-                  # Format          Bit depth  Chroma
-                  # ---------------------------------
-                  # yuv420p          8-bit     4:2:0
-                  # yuv420p10le     10-bit     4:2:0
-                  # yuv420p12le     12-bit     4:2:0
-                  #
-                  # yuv422p          8-bit     4:2:2
-                  # yuv422p10le     10-bit     4:2:2
-                  # yuv422p12le     12-bit     4:2:2
-                  #
-                  # yuv444p          8-bit     4:4:4
-                  # yuv444p10le     10-bit     4:4:4
-                  # yuv444p12le     12-bit     4:4:4
-                  #
-                  # Encoder compatibility:
-                  #
-                  # Format          SVT   AOM   x264  x265
-                  # --------------------------------------
-                  # yuv420p         yes   yes   yes   yes
-                  # yuv420p10le     yes   yes   yes   yes
-                  # yuv420p12le      no   yes    no   yes
-                  #
-                  # yuv422p          no   yes   yes   yes
-                  # yuv422p10le      no   yes   yes   yes
-                  # yuv422p12le      no   yes    no   yes
-                  #
-                  # yuv444p          no   yes   yes   yes
-                  # yuv444p10le      no   yes   yes   yes
-                  # yuv444p12le      no   yes    no   yes
-                  #
-                  # SVT  = libsvtav1 (AV1)
-                  # AOM  = libaom-av1 (AV1)
-                  # x264 = libx264   (H.264/AVC)
-                  # x265 = libx265   (H.265/HEVC)
-                  #
-                  # Actual support depends on the encoder build,
-                  # library version and selected codec profile.
-                  #
-                  # Bit depth:
-                  #  8-bit =  256 possible values per component
-                  # 10-bit = 1024 possible values per component
-                  # 12-bit = 4096 possible values per component
-                  #
-                  # Chroma subsampling:
-                  # 4:2:0 = half horizontal and vertical chroma
-                  #         resolution.
-                  # 4:2:2 = half horizontal chroma resolution.
-                  # 4:4:4 = full chroma resolution.
-                  #
-                  # Pixel format notation:
-                  # yuv = YCbCr colour components
-                  # p   = planar component storage
-                  # le  = little-endian sample storage
-                  #
-                  # Increasing bit depth:
-                  # 8-bit -> 10-bit or 12-bit
-                  # 10-bit -> 12-bit
-                  #
-                  # Can improve compression efficiency.
-                  # Can reduce encoding artefacts and banding.
-                  # Cannot recover missing source information.
-                  #
-                  # Decreasing bit depth:
-                  # 12-bit -> 10-bit or 8-bit
-                  # 10-bit -> 8-bit
-                  #
-                  # Reduces tonal precision.
-                  # May introduce banding and quantisation errors.
-                  # Dithering can mitigate visible banding.
-                  #
-                  # Increasing chroma resolution:
-                  # 4:2:0 -> 4:2:2 or 4:4:4
-                  # 4:2:2 -> 4:4:4
-                  #
-                  # Interpolates missing chroma samples.
-                  # Cannot recover original colour detail.
-                  #
-                  # Decreasing chroma resolution:
-                  # 4:4:4 -> 4:2:2 or 4:2:0
-                  # 4:2:2 -> 4:2:0
-                  #
-                  # Permanently discards chroma information.
-                  # May improve compression efficiency.
-                  # May reduce colour detail around sharp edges.
-                  #
-                  # Preserving the source pixel format:
-                  # Preserves bit depth and chroma resolution.
-                  # Does not imply lossless compression.
-                  #
-                  # HDR and SDR:
-                  # Bit depth and dynamic range are independent.
-                  # 10-bit and 12-bit can represent SDR or HDR.
-                  # Increasing bit depth does not create HDR.
-                  # Reducing bit depth does not perform tone mapping.
-                  # Avoid converting HDR recordings to 8-bit.
-                  #
-                  # Recommended formats:
-                  # yuv420p     = maximum playback compatibility
-                  # yuv420p10le = general-purpose compression
-                  # yuv422p10le = 10-bit camera footage
-                  # yuv444p10le = full-chroma source footage
-                  #
-                  # Prefer preserving the source chroma resolution
-                  # when retaining colour detail is important.
-                  #
-                  # Higher bit depths and chroma resolutions may
-                  # reduce hardware decoding compatibility.
-                  #
-                  # Spatial resolution remains unchanged.
-                  # No resizing is performed.
-
-# H.264 profile:
+# The Main profile uses 8-bit 4:2:0. Let x264 choose the level.
 video_profile="main"
-                  # Main supports B-frames and CABAC.
-                  # Let x264 choose the level for the actual frame rate.
 
-# Resolution:
-# Fit landscape footage within 1280x720 and portrait within 720x1280.
-# Use the display aspect ratio (dar) to avoid stretching or cropping.
-# Round to even dimensions for 4:2:0 and output square pixels.
-# 16:9 = 1280x720, 9:16 = 720x1280, 4:3 = 960x720.
+# ── Pixel format and resolution ─────────────────────────────────────────────
+
+# Planar YUV formats. The suffix le means little-endian storage.
+#
+# Chroma   8 bits       10 bits         12 bits
+# 4:2:0    yuv420p      yuv420p10le     yuv420p12le
+# 4:2:2    yuv422p      yuv422p10le     yuv422p12le
+# 4:4:4    yuv444p      yuv444p10le     yuv444p12le
+#
+# 4:2:0 halves both chroma dimensions. 4:2:2 halves only the width.
+# 4:4:4 retains both dimensions. Reducing chroma resolution discards
+# colour detail. Upsampling cannot recover it.
+#
+# 8, 10 and 12 bits provide 256, 1024 and 4096 levels per component.
+# Higher precision can reduce banding. Reducing bit depth may introduce
+# quantisation artefacts. Changing bit depth does not tone-map HDR.
+#
+# Typical encoder support. Confirm against the installed build and profile
+# with ffmpeg -hide_banner -h encoder=NAME.
+#
+# Encoder      4:2:0 bits      4:2:2 bits      4:4:4 bits
+# libx264      8, 10           8, 10           8, 10
+# libx265      8, 10, 12       8, 10, 12       8, 10, 12
+# libaom-av1   8, 10, 12       8, 10, 12       8, 10, 12
+# libsvtav1    8, 10           —               —
+#
+# 8-bit 4:2:0 offers broad playback support. 10-bit 4:2:2 preserves the
+# chroma resolution and bit depth of camera footage recorded in that format.
+pixel_format="yuv420p"
+
+# Fit landscape footage within 1280×720 and portrait within 720×1280.
+# Use display aspect ratio, even dimensions, square pixels and Lanczos.
+# Smaller sources may be upscaled. A 4:3 source becomes 960×720.
 video_filter="scale=w='2*round(min(if(gte(dar,1),1280,720),if(gte(dar,1),720,1280)*dar)/2)'"
 video_filter+=":h='2*round(min(if(gte(dar,1),720,1280),if(gte(dar,1),1280,720)/dar)/2)'"
 video_filter+=":flags=lanczos,setsar=1"
 
-# Frame rate:
-# Preserve original presentation timestamps and frames.
-# Do not specify -r or an fps filter.
-# Ordinary 120 fps recordings retain their original frame rate.
-# S&Q recordings retain their slow-motion playback timing.
+# ── Audio and output ────────────────────────────────────────────────────────
 
-# Audio settings:
+# Target bitrate per audio track. Every available audio track is encoded.
+# No audio track is added to silent footage.
+#
+# Stereo bitrate guide
+#    64–96 kbps    speech and compact recordings
+#  112–160 kbps    general listening
+#  192–256 kbps    music and detailed recordings
+#  288–320 kbps    higher bitrate with diminishing returns
+#
+# AAC-LC converts each track to stereo at 48 kHz.
 audio_codec="aac"
 audio_bitrate="128k"
 audio_opts=(-profile:a aac_low -ac 2 -ar 48000)
-                  # AAC Low Complexity (AAC-LC) for MP4 playback.
-                  # Encode each available audio track in stereo at 48 kHz.
-                  # Bitrates are targets per audio track, not per channel.
-                  #
-                  #  64k = low bitrate, suitable for speech
-                  #  80k = compact speech recordings
-                  #  96k = basic stereo quality
-                  # 112k = reasonable stereo quality
-                  # 128k = smaller stereo files
-                  # 160k = good stereo quality
-                  # 192k = recommended default for stereo
-                  # 224k = very good stereo quality
-                  # 256k = higher bitrate for music
-                  # 288k = high-quality stereo
-                  # 320k = usually unnecessary for stereo
-                  #
-                  # Mono sources are upmixed to stereo.
-                  # Multichannel sources are downmixed to stereo.
-                  # The encoder targets the configured average bitrate.
 
-# Preserve capture metadata on every encode. The original ExifTool
-# report also retains repeated samples from timed metadata tracks.
+# Fast start places the MP4 index before the media data.
+container_opts=(-movflags +faststart)
 output_dir="compressed_x264_720p"
+
+# ── Preflight and temporary files ───────────────────────────────────────────
+
+for tool in ffmpeg ffprobe exiftool; do
+  if ! command -v "$tool" >/dev/null; then
+    printf 'ERROR: %s is required.\n' "$tool" >&2
+    exit 1
+  fi
+done
 
 encoders=$(ffmpeg -hide_banner -encoders)
 for encoder in "$video_codec" "$audio_codec"; do
   if ! awk -v name="$encoder" '$2 == name { found=1 } END { exit !found }' \
-    <<< "$encoders"; then
+      <<< "$encoders"; then
     printf 'ERROR: FFmpeg does not support %s.\n' "$encoder" >&2
     exit 1
   fi
 done
-if ! command -v exiftool >/dev/null; then
-  printf 'ERROR: ExifTool is required for MP4 metadata.\n' >&2
-  exit 1
-fi
 
 mkdir -p -- "$output_dir"
 
-# Keep unfinished files in a private directory on the destination filesystem.
+# Use a private working directory on the output filesystem. Rename each
+# finished file atomically, and clean up any partial work on exit.
 work_dir=""
 cleanup() {
   if [[ -n $work_dir ]]; then
     rm -rf -- "$work_dir"
+    work_dir=""
   fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Keep the full ExifTool report outside the video. Repeated samples can
+# be large, and the static capture tags represent only one value per field.
+save_report() {
+  local source=$1 report=$2
+  [[ -s $report ]] && return 0
+  printf 'Extracting metadata: %s\n' "$source"
+  work_dir=$(mktemp -d "$output_dir/.metadata.XXXXXXXX")
+  exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$source" \
+    > "$work_dir/report.txt"
+  mv -- "$work_dir/report.txt" "$report"
+  cleanup
+}
+
+print_elapsed() {
+  local label=$1 seconds=$2
+  printf '%s: %02d:%02d:%02d (HH:MM:SS)\n' "$label" \
+    "$((seconds / 3600))" "$((seconds / 60 % 60))" "$((seconds % 60))"
+}
+
+# ── Recording time and time zone ────────────────────────────────────────────
 
 # Read the MP4 movie header first. Some cameras date only the video track.
 probe_creation_time() {
@@ -304,8 +214,9 @@ local_from_utc() {
 # Keep the UTC instant and the local calendar date separate. MP4 header
 # dates have whole-second precision. Text tags can retain fractional seconds.
 read_dates() {
-  local source=$1 raw tags stamp zone instant epoch="" zulu=""
-  local pattern='^([0-9]{4})[:-]([0-9]{2})[:-]([0-9]{2})[T ]([0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$'
+  local source=$1 raw tags stamp zone instant epoch="" zulu="" time_source
+  local pattern='^([0-9]{4})[:-]([0-9]{2})[:-]([0-9]{2})[T ]'
+  pattern+='([0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$'
   creation_time=""
   local_time=""
   time_source="camera timestamp"
@@ -323,7 +234,8 @@ read_dates() {
   while IFS= read -r stamp; do
     [[ $stamp =~ $pattern ]] || continue
     zone=${BASH_REMATCH[6]}
-    stamp="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}T${BASH_REMATCH[4]}${BASH_REMATCH[5]}$zone"
+    stamp="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+    stamp+="T${BASH_REMATCH[4]}${BASH_REMATCH[5]}$zone"
     instant=$(date --date="$stamp" +%s 2>/dev/null) || continue
     if [[ -n $epoch && $instant != "$epoch" ]]; then
       printf 'WARNING: Ignoring %s, which disagrees with %s.\n' "$stamp" "$raw" >&2
@@ -358,6 +270,8 @@ read_dates() {
   printf 'Local recording time: %s (%s)\n' "$local_time" "$time_source"
 }
 
+# ── Capture metadata ────────────────────────────────────────────────────────
+
 # Build ExifTool mappings for the original recording. Later assignments
 # take precedence if a camera supplies several versions of a field.
 # Do not copy the old codec, dimensions, rotation, time base or track IDs.
@@ -376,9 +290,10 @@ capture_tags=(
   --Keys:CreationTime
   '-XMP-dc:Title<Title'
   '-XMP-dc:Description<Description'
-  '-XMP-dc:Creator<Creator'
   '-XMP-dc:Rights<Copyright'
   '-XMP-dc:Rights<XMP-dc:Rights'
+  '-XMP-dc:Creator<Artist'
+  '-XMP-dc:Creator<Creator'
   -XMP-dc:Subject
   -Keys:AndroidMake -Keys:AndroidModel
 )
@@ -465,21 +380,25 @@ capture_tags+=(
   '-XMP-exif:GPSImgDirectionRef<GPSImgDirectionRef'
 )
 
-# Only the temporary MP4 is edited. The source stays read-only.
+# ── MP4 metadata ────────────────────────────────────────────────────────────
+
+# Embed the camera fields in the temporary MP4. Set the local timestamp
+# last so it retains both the recording offset and fractional seconds.
 write_metadata() {
-  local source=$1 target=$2 actual
+  local source=$1 target=$2
   local -a opts=(-q -api LargeFileSupport=1 -api QuickTimeUTC=0
                  -TagsFromFile "$source" "${capture_tags[@]}")
-  # Explicit date assignments go last so capture tags cannot override
-  # the UTC header or the camera's local date and numeric offset.
   if [[ -n $local_time ]]; then
     opts+=("-Keys:CreationDate=$local_time"
            "-XMP-exif:DateTimeOriginal=$local_time"
            "-ItemList:ContentCreateDate=$local_time")
   fi
   exiftool "${opts[@]}" -overwrite_original "$target"
+}
 
-  # Verify the file before publishing it under its final name.
+# Check the finished container before exposing its final filename.
+verify_metadata() {
+  local target=$1 actual
   if [[ -n $creation_time ]]; then
     actual=$(probe_creation_time "$target")
     if [[ -z $actual || $(date -u --date="$actual" +%FT%TZ) != "$creation_time" ]]; then
@@ -489,15 +408,17 @@ write_metadata() {
   fi
   if [[ -n $local_time ]]; then
     actual=$(exiftool -api LargeFileSupport=1 -n -s3 -Keys:CreationDate "$target")
-    if [[ ${actual:0:4}-${actual:5:2}-${actual:8:2}T${actual:11} != "$local_time" ]]; then
+    actual="${actual:0:4}-${actual:5:2}-${actual:8:2}T${actual:11}"
+    if [[ $actual != "$local_time" ]]; then
       printf 'ERROR: Expected local time %s but found %s.\n' "$local_time" "$actual" >&2
       exit 1
     fi
   fi
-  touch -m -r "$source" -- "$target"
 }
 
-# Preserve the original naming convention and skip completed encodes.
+# ── Batch encoding ──────────────────────────────────────────────────────────
+
+# Process lowercase .mp4 files in this directory only.
 for video_file in ./*.mp4; do
   [[ -f $video_file ]] || continue
   base="${video_file#./}"
@@ -506,17 +427,7 @@ for video_file in ./*.mp4; do
   metadata_file="$output_dir/$base.metadata.txt"
   file_start=$SECONDS
 
-  # Keep the full readable report even for a previously encoded clip.
-  if [[ ! -s $metadata_file ]]; then
-    printf 'Extracting metadata: %s\n' "$video_file"
-    work_dir=$(mktemp -d "$output_dir/.metadata.XXXXXXXX")
-    exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$video_file" \
-      > "$work_dir/report.txt"
-    mv -- "$work_dir/report.txt" "$metadata_file"
-    rmdir -- "$work_dir"
-    work_dir=""
-  fi
-
+  save_report "$video_file" "$metadata_file"
   if [[ -e $output_file ]]; then
     printf 'Skipping existing file: %s\n\n' "$output_file"
     continue
@@ -525,71 +436,34 @@ for video_file in ./*.mp4; do
   read_dates "$video_file"
   work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
   temporary_file="$work_dir/video.mp4"
-
-  # Let FFmpeg build the new container. Restore the original metadata
-  # with ExifTool after encoding, before the final rename.
-  file_metadata_opts=(-map_metadata -1)
+  # Replace only global tags. Preserve track languages and chapter tags.
+  file_metadata_opts=(-map_metadata:g -1)
   if [[ -n $creation_time ]]; then
     file_metadata_opts+=(-metadata "creation_time=$creation_time")
   fi
 
-  # ── Calculate GOP from the original frame rate ────────────────────────
-  #
-  # FFprobe returns the average frame rate as a rational number.
-  # For example, 30000/1001 corresponds to approximately 29.97 fps.
-  #
-  # Round to the nearest integer number of frames.
-  #
-  frame_rate=$(ffprobe -v error \
-    -select_streams v:0 \
-    -show_entries stream=avg_frame_rate \
-    -of default=noprint_wrappers=1:nokey=1 \
-    "$video_file")
-
-  gop=$(awk -F/ -v seconds="$gop_seconds" '
+  # Round the average frame rate multiplied by the GOP target. FFprobe
+  # reports a fraction, for example 30000/1001 for approximately 29.97 fps.
+  frame_rate=$(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=avg_frame_rate -of default=nw=1:nk=1 "$video_file")
+  if ! gop=$(awk -F/ -v seconds="$gop_seconds" '
     $1 > 0 && $2 > 0 {
-      gop = int(($1 / $2) * seconds + 0.5)
-      print (gop < 1 ? 1 : gop)
+      frames = int(($1 / $2) * seconds + 0.5)
+      print (frames < 1 ? 1 : frames)
       exit
     }
     { exit 1 }
     END { if (NR == 0) exit 1 }
-  ' <<< "$frame_rate")
+  ' <<< "$frame_rate"); then
+    printf 'ERROR: Invalid frame rate for %s: %s\n' "$video_file" "$frame_rate" >&2
+    exit 1
+  fi
 
-  # ── Encode video/audio with FFmpeg ─────────────────────────────────────
-  #
-  # Input:
-  #   Lowercase .mp4 recordings
-  #
-  # Output:
-  #   MP4 with fast start for progressive playback
-  #   Encode to a temporary file first.
-  #   Rename only after successful completion.
-  #
-  # Video:
-  #   Codec: libx264
-  #   CRF: configured above
-  #   Preset: configured above
-  #   Maximum GOP length: configured above
-  #   Constant rate factor mode
-  #   Pixel format: configured above
-  #   Resolution: fit within 1280x720 or 720x1280
-  #   Frame rate: original timestamps preserved
-  #   Lanczos scaling, no frame interpolation
-  #
-  # Audio:
-  #   Codec: AAC-LC
-  #   Bitrate: configured above
-  #   Stereo, 48 kHz
-  #
-  # Metadata:
-  #   Embed capture tags and the original timestamp when available.
-  #   Exclude unsupported proprietary data streams.
-  #   Save original camera metadata in a separate sidecar.
-  #
-  printf "Encoding: %s\n" "$video_file"
-
-  ffmpeg -hide_banner -n -i "$video_file" \
+  # Map the first video and every audio track. Use the input time base
+  # without forcing a frame rate, including for VFR and slow-motion clips.
+  # The muxer can round timestamps to the output container's precision.
+  printf 'Encoding: %s\n' "$video_file"
+  ffmpeg -hide_banner -nostdin -n -i "$video_file" \
     -map 0:v:0 \
     -map '0:a?' \
     "${file_metadata_opts[@]}" \
@@ -606,54 +480,23 @@ for video_file in ./*.mp4; do
     -c:a "$audio_codec" \
     -b:a "$audio_bitrate" \
     "${audio_opts[@]}" \
-    -movflags +faststart \
+    "${container_opts[@]}" \
     "$temporary_file"
 
-  # Frame rate:
-  # Preserve original presentation timestamps and frames.
-  # Do not specify -r or an fps filter.
-  #
-  # -fps_mode passthrough:
-  #   Pass each frame with its original presentation timestamp.
-  #
-  # -enc_time_base:v demux:
-  #   Use the original input stream's time base for encoding.
-  #   Prevent timestamp quantisation to the nominal frame rate.
-  #   Particularly important for variable frame rate recordings.
-  #
-  # Embed the original capture metadata and verify dates before publishing.
   write_metadata "$video_file" "$temporary_file"
+  verify_metadata "$temporary_file"
+  touch -m -r "$video_file" -- "$temporary_file"
   mv -- "$temporary_file" "$output_file"
-  rmdir -- "$work_dir"
-  work_dir=""
+  cleanup
 
-  # ── Encoding summary ──────────────────────────────────────────────────
-  printf "Encoded '%s' -> '%s'\n" \
-    "$video_file" "$output_file"
-
+  printf "Encoded '%s' -> '%s'\n" "$video_file" "$output_file"
   printf "Video: codec=%s crf=%s preset=%s gop=%s pix_fmt=%s\n" \
     "$video_codec" "$crf" "$preset" "$gop" \
     "$pixel_format"
-
-  printf "Audio: codec=%s bitrate=%s\n" \
-    "$audio_codec" "$audio_bitrate"
-
-  printf "Metadata: %s\n" "$metadata_file"
-
-  # ── Individual execution time ─────────────────────────────────────────
-  file_elapsed=$((SECONDS - file_start))
-
-  printf "Processing time: %02d:%02d:%02d (HH:MM:SS)\n\n" \
-    "$((file_elapsed / 3600))" \
-    "$(((file_elapsed % 3600) / 60))" \
-    "$((file_elapsed % 60))"
-
+  printf 'Audio: codec=%s bitrate=%s\n' "$audio_codec" "$audio_bitrate"
+  printf 'Metadata: %s\n' "$metadata_file"
+  print_elapsed 'Processing time' "$((SECONDS - file_start))"
+  printf '\n'
 done
 
-# ── Total execution time ──────────────────────────────────────────────────────
-total_elapsed=$((SECONDS - script_start))
-
-printf "\nTotal execution time: %02d:%02d:%02d (HH:MM:SS)\n" \
-  "$((total_elapsed / 3600))" \
-  "$(((total_elapsed % 3600) / 60))" \
-  "$((total_elapsed % 60))"
+print_elapsed 'Total execution time' "$((SECONDS - script_start))"
