@@ -24,7 +24,7 @@ printf 'Video directory: %s\n' "$PWD"
 # 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
 # A variable frame rate makes the elapsed interval approximate.
 video_codec="libsvtav1"
-crf=24
+crf=20
 preset=4
 gop_seconds=2
 
