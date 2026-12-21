@@ -4,7 +4,13 @@
 # Run in the recordings directory. Each lowercase .mp4 file produces
 # a video and a plain-text metadata report under compressed_x265_720p/.
 # Originals and existing encodes stay untouched. Missing reports are rebuilt.
-# GPS coordinates and camera and lens serial numbers are retained when present.
+# Default MP4s retain GPS and serial numbers when available.
+# --share writes a fresh encode under compressed_x265_720p/share/ without
+# copying source tags, chapters or timestamps. Filenames and content remain.
+# --reports-only supplements local reports without encoding any videos.
+# Both modes keep the detailed reports in the parent output directory.
+# Sony RTMD needs Python 3 and sony_rtmd.py beside this script or in your
+# home directory. Set SONY_RTMD to override the path.
 #
 # Requires Bash, GNU coreutils, awk, FFmpeg, FFprobe and ExifTool.
 set -euo pipefail
@@ -89,6 +95,16 @@ audio_opts=(-profile:a aac_low -ac 2 -ar 48000)
 container_opts=(-tag:v hvc1 -movflags +faststart)
 output_dir="compressed_x265_720p"
 
+reports_only=0
+share=0
+video_dir="$output_dir"
+case "$*" in
+  --reports-only) reports_only=1 ;;
+  --share) share=1; video_dir="$output_dir/share" ;;
+  '') ;;
+  *) echo "Usage: $0 [--reports-only | --share]" >&2; exit 2 ;;
+esac
+
 # ── Preflight and temporary files ───────────────────────────────────────────
 
 for tool in ffmpeg ffprobe exiftool; do
@@ -107,7 +123,7 @@ for encoder in "$video_codec" "$audio_codec"; do
   fi
 done
 
-mkdir -p -- "$output_dir"
+mkdir -p -- "$video_dir"
 
 # Use a private working directory on the output filesystem. Rename each
 # finished file atomically, and clean up any partial work on exit.
@@ -122,17 +138,79 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Keep the full ExifTool report outside the video. Repeated samples can
-# be large, and the static capture tags represent only one value per field.
+# Use the existing sony_rtmd.py CLI. Read sample timestamps directly from
+# the source. The CSV is private until the report is ready to publish.
+script_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+helper=${SONY_RTMD:-"$script_dir/sony_rtmd.py"}
+if [[ ! -f $helper && -z ${SONY_RTMD:-} ]]; then helper="$HOME/sony_rtmd.py"; fi
+marker='[SonyRTMD] End lens samples v1'
+
+prepare_lens() {
+  local source=$1 streams
+  lens_tags="$work_dir/lens.tags"
+  : > "$lens_tags"
+  streams=$(ffprobe -v error -select_streams d -show_entries stream=codec_tag_string \
+    -of default=nw=1:nk=1 "$source")
+  grep -Fqx rtmd <<< "$streams" || return 0
+  if [[ ! -r $helper ]]; then
+    echo "Missing sony_rtmd.py. Set SONY_RTMD to its path." >&2
+    exit 1
+  fi
+  if ! python3 "$helper" --csv "$source" > "$work_dir/lens.csv"; then
+    printf 'WARNING: No usable RTMD summary for %s. Keeping ExifTool metadata.\n' "$source" >&2
+    return 0
+  fi
+  # Static tags refer strictly to sample zero. Extrema ignore absent
+  # readings. Never replace a missing first or last sample with a neighbour.
+  LC_ALL=C awk -F, '
+    NR==1 {
+      if ($0!="sample,pts_seconds,actual_mm,equivalent_mm,focus_m") exit 1
+      key[3]="FOCAL_LENGTH"; key[4]="FOCAL_LENGTH_IN_35MM_FORMAT"; key[5]="FOCUS_DISTANCE"
+      next
+    }
+    {
+      for (i=3;i<=5;i++) {
+        last[i]=$i
+        if ($i=="") continue
+        if ($i !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+        if (NR==2) print key[i] "=" $i
+        if (!count[i] || $i+0 < lo[i]+0) lo[i]=$i
+        if (!count[i] || $i+0 > hi[i]+0) hi[i]=$i
+        count[i]++
+      }
+    }
+    END {
+      if (!count[3]) exit 1
+      print "RTMD_SAMPLE_COUNT=" NR-1
+      for (i=3;i<=5;i++) if (count[i]) {
+        print key[i] "_VALID_COUNT=" count[i]
+        print key[i] "_MIN=" lo[i]
+        print key[i] "_MAX=" hi[i]
+        if (last[i]!="") print key[i] "_END=" last[i]
+      }
+    }' "$work_dir/lens.csv" > "$lens_tags"
+}
+
 save_report() {
-  local source=$1 report=$2
-  [[ -s $report ]] && return 0
-  printf 'Extracting metadata: %s\n' "$source"
-  work_dir=$(mktemp -d "$output_dir/.metadata.XXXXXXXX")
-  exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$source" \
-    > "$work_dir/report.txt"
-  mv -- "$work_dir/report.txt" "$report"
-  cleanup
+  local source=$1 report=$2 tmp="$work_dir/report.txt"
+  if [[ -s $report ]]; then
+    [[ -s $lens_tags ]] || return 0
+    grep -Fxq "$marker" "$report" && return 0
+    cp -p -- "$report" "$tmp"
+  else
+    exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$source" > "$tmp"
+  fi
+  if [[ -s $lens_tags ]]; then
+    {
+      printf '\n[SonyRTMD] Lens summary (focal lengths in mm, focus distance in m)\n'
+      cat "$lens_tags"
+      printf '\n[SonyRTMD] Lens samples v1\n'
+      cat "$work_dir/lens.csv"
+      printf '%s\n' "$marker"
+    } >> "$tmp"
+  fi
+  mv -- "$tmp" "$report"
+  printf 'Metadata saved: %s\n' "$report"
 }
 
 print_elapsed() {
@@ -386,6 +464,25 @@ write_metadata() {
   local source=$1 target=$2
   local -a opts=(-q -api LargeFileSupport=1 -api QuickTimeUTC=0
                  -TagsFromFile "$source" "${capture_tags[@]}")
+  # MP4 holds static readings and a compact summary. Per-sample data
+  # stays in the report. Only the standard EXIF equivalent is rounded.
+  if [[ -s $lens_tags ]]; then
+    local key value whole summary previous
+    while IFS='=' read -r key value; do
+      case "$key" in
+        FOCAL_LENGTH) opts+=("-XMP-exif:FocalLength#=$value") ;;
+        FOCUS_DISTANCE) opts+=("-XMP-exif:SubjectDistance#=$value") ;;
+        FOCAL_LENGTH_IN_35MM_FORMAT)
+          whole=$(LC_ALL=C awk -v v="$value" 'BEGIN {print int(v+0.5)}')
+          opts+=("-XMP-exif:FocalLengthIn35mmFormat#=$whole"
+                 "-VideoKeys:FocalLengthIn35mmFormat#=$value") ;;
+      esac
+    done < "$lens_tags"
+    previous=$(exiftool -api LargeFileSupport=1 -b -XMP-xmpDM:LogComment "$source")
+    summary=$(<"$lens_tags")
+    printf '%s%s\n%s\n' "${previous:+$previous$'\n'}" '[SonyRTMD] Lens summary (mm, m)' "$summary" > "$work_dir/log.txt"
+    opts+=("-XMP-xmpDM:LogComment<=$work_dir/log.txt")
+  fi
   if [[ -n $local_time ]]; then
     opts+=("-Keys:CreationDate=$local_time"
            "-XMP-exif:DateTimeOriginal=$local_time"
@@ -397,6 +494,16 @@ write_metadata() {
 # Check the finished container before exposing its final filename.
 verify_metadata() {
   local target=$1 actual
+  if [[ -s $lens_tags ]]; then
+    local tag
+    exiftool -api LargeFileSupport=1 -b -XMP-xmpDM:LogComment "$target" > "$work_dir/check.txt"
+    while IFS= read -r tag; do
+      if ! grep -Fxq -- "$tag" "$work_dir/check.txt"; then
+        printf 'ERROR: Missing or changed RTMD field %s in %s.\n' "$tag" "$target" >&2
+        exit 1
+      fi
+    done < "$lens_tags"
+  fi
   if [[ -n $creation_time ]]; then
     actual=$(probe_creation_time "$target")
     if [[ -z $actual || $(date -u --date="$actual" +%FT%TZ) != "$creation_time" ]]; then
@@ -414,6 +521,17 @@ verify_metadata() {
   fi
 }
 
+# Check the rendered MP4 before publishing a sharing copy. The FFmpeg
+# mapping below discards metadata at source. This is an additional check.
+verify_share() {
+  local target=$1
+  exiftool -api LargeFileSupport=1 -a -s -G1 '-GPS*' '-*SerialNumber*'     -LocationInformation -Make -Model -LensModel -XMP:all -Artist -Author     -Title -Comment -Description "$target" > "$work_dir/private-tags.txt"
+  if [[ -s $work_dir/private-tags.txt ]]; then
+    printf 'ERROR: Unexpected identifying metadata in sharing copy.\n' >&2
+    exit 1
+  fi
+}
+
 # ── Batch encoding ──────────────────────────────────────────────────────────
 
 # Process lowercase .mp4 files in this directory only.
@@ -421,22 +539,32 @@ for video_file in ./*.mp4; do
   [[ -f $video_file ]] || continue
   base="${video_file#./}"
   base="${base%.mp4}"
-  output_file="$output_dir/$base.mp4"
+  output_file="$video_dir/$base.mp4"
   metadata_file="$output_dir/$base.metadata.txt"
   file_start=$SECONDS
 
+  if [[ -e $output_file || $reports_only == 1 ]] && [[ -s $metadata_file ]] &&
+      grep -Fxq "$marker" "$metadata_file"; then
+    printf 'Report already includes lens readings: %s\n' "$metadata_file"
+    continue
+  fi
+  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
+  prepare_lens "$video_file"
   save_report "$video_file" "$metadata_file"
+  if (( reports_only )); then cleanup; continue; fi
   if [[ -e $output_file ]]; then
+    cleanup
     printf 'Skipping existing file: %s\n\n' "$output_file"
     continue
   fi
 
-  read_dates "$video_file"
-  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
+  if (( ! share )); then read_dates "$video_file"; fi
   temporary_file="$work_dir/video.mp4"
-  # Replace only global tags. Preserve track languages and chapter tags.
+  # Normal encodes retain track languages and chapters.
   file_metadata_opts=(-map_metadata:g -1)
-  if [[ -n $creation_time ]]; then
+  if (( share )); then
+    file_metadata_opts+=(-map_metadata:s -1 -map_chapters -1)
+  elif [[ -n $creation_time ]]; then
     file_metadata_opts+=(-metadata "creation_time=$creation_time")
   fi
 
@@ -480,9 +608,13 @@ for video_file in ./*.mp4; do
     "${container_opts[@]}" \
     "$temporary_file"
 
-  write_metadata "$video_file" "$temporary_file"
-  verify_metadata "$temporary_file"
-  touch -m -r "$video_file" -- "$temporary_file"
+  if (( share )); then
+    verify_share "$temporary_file"
+  else
+    write_metadata "$video_file" "$temporary_file"
+    verify_metadata "$temporary_file"
+    touch -m -r "$video_file" -- "$temporary_file"
+  fi
   mv -- "$temporary_file" "$output_file"
   cleanup
 
