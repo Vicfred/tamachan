@@ -24,7 +24,7 @@ printf 'Video directory: %s\n' "$PWD"
 # 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
 # A variable frame rate makes the elapsed interval approximate.
 video_codec="libaom-av1"
-crf=20
+crf=24
 cpu_used=5
 gop_seconds=2
 
@@ -60,7 +60,7 @@ threads=16
 #
 # 8-bit 4:2:0 offers broad playback support. 10-bit 4:2:2 preserves the
 # chroma resolution and bit depth of camera footage recorded in that format.
-pixel_format="yuv420p10le"
+pixel_format="yuv422p10le"
 
 # Keep the source resolution. No scaling or frame interpolation is applied.
 
