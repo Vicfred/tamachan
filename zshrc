@@ -25,7 +25,8 @@ alias wow="git status"
 # https://github.com/trapd00r/LS_COLORS
 # https://github.com/Vicfred/LS_COLORS
 # manually modified, included in the repo.
-. "$HOME/.local/share/lscolors.sh"
+#. "$HOME/.local/share/lscolors.sh"
+eval "$(dircolors -b /usr/share/ls-colors/LS_COLORS)"
 
 # Color man pages.
 export PAGER=less
