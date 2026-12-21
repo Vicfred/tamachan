@@ -6,6 +6,9 @@
 # Originals and existing encodes stay untouched. Missing reports are rebuilt.
 # GPS coordinates and camera and lens serial numbers are retained when present.
 #
+# Use --reports-only to backfill reports without starting any encodes.
+# Sony RTMD requires Python 3 and sony_rtmd.py beside this script or in
+# your home directory. SONY_RTMD can override the helper path.
 # Requires Bash, GNU coreutils, awk, FFmpeg, FFprobe and ExifTool.
 set -euo pipefail
 IFS=$'\n\t'
@@ -115,17 +118,85 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Keep the full ExifTool report outside the video. Repeated samples can
-# be large, and the static capture tags represent only one value per field.
+# Use the existing sony_rtmd.py CLI. Read sample timestamps directly from
+# the source. The CSV is private until the report is ready to publish.
+script_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+helper=${SONY_RTMD:-"$script_dir/sony_rtmd.py"}
+if [[ ! -f $helper && -z ${SONY_RTMD:-} ]]; then helper="$HOME/sony_rtmd.py"; fi
+marker='[SonyRTMD] End lens samples v1'
+reports_only=0
+case "$*" in
+  --reports-only) reports_only=1 ;;
+  '') ;;
+  *) echo "Usage: $0 [--reports-only]" >&2; exit 2 ;;
+esac
+
+prepare_lens() {
+  local source=$1 streams
+  lens_tags="$work_dir/lens.tags"
+  : > "$lens_tags"
+  streams=$(ffprobe -v error -select_streams d -show_entries stream=codec_tag_string \
+    -of default=nw=1:nk=1 "$source")
+  grep -Fqx rtmd <<< "$streams" || return 0
+  if [[ ! -r $helper ]]; then
+    echo "Missing sony_rtmd.py. Set SONY_RTMD to its path." >&2
+    exit 1
+  fi
+  if ! python3 "$helper" --csv "$source" > "$work_dir/lens.csv"; then
+    printf 'WARNING: No usable RTMD summary for %s. Keeping ExifTool metadata.\n' "$source" >&2
+    return 0
+  fi
+  # Static tags refer strictly to sample zero. Extrema ignore absent
+  # readings. Never replace a missing first or last sample with a neighbour.
+  LC_ALL=C awk -F, '
+    NR==1 {
+      if ($0!="sample,pts_seconds,actual_mm,equivalent_mm,focus_m") exit 1
+      key[3]="FOCAL_LENGTH"; key[4]="FOCAL_LENGTH_IN_35MM_FORMAT"; key[5]="FOCUS_DISTANCE"
+      next
+    }
+    {
+      for (i=3;i<=5;i++) {
+        last[i]=$i
+        if ($i=="") continue
+        if ($i !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+        if (NR==2) print key[i] "=" $i
+        if (!count[i] || $i+0 < lo[i]+0) lo[i]=$i
+        if (!count[i] || $i+0 > hi[i]+0) hi[i]=$i
+        count[i]++
+      }
+    }
+    END {
+      if (!count[3]) exit 1
+      print "RTMD_SAMPLE_COUNT=" NR-1
+      for (i=3;i<=5;i++) if (count[i]) {
+        print key[i] "_VALID_COUNT=" count[i]
+        print key[i] "_MIN=" lo[i]
+        print key[i] "_MAX=" hi[i]
+        if (last[i]!="") print key[i] "_END=" last[i]
+      }
+    }' "$work_dir/lens.csv" > "$lens_tags"
+}
+
 save_report() {
-  local source=$1 report=$2
-  [[ -s $report ]] && return 0
-  printf 'Extracting metadata: %s\n' "$source"
-  work_dir=$(mktemp -d "$output_dir/.metadata.XXXXXXXX")
-  exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$source" \
-    > "$work_dir/report.txt"
-  mv -- "$work_dir/report.txt" "$report"
-  cleanup
+  local source=$1 report=$2 tmp="$work_dir/report.txt"
+  if [[ -s $report ]]; then
+    [[ -s $lens_tags ]] || return 0
+    grep -Fxq "$marker" "$report" && return 0
+    cp -p -- "$report" "$tmp"
+  else
+    exiftool -api LargeFileSupport=1 -ee -G1 -a -s "$source" > "$tmp"
+  fi
+  if [[ -s $lens_tags ]]; then
+    {
+      printf '\n[SonyRTMD] Lens summary (focal lengths in mm, focus distance in m)\n'
+      cat "$lens_tags"
+      printf '\n[SonyRTMD] Lens samples v1\n'
+      cat "$work_dir/lens.csv"
+      printf '%s\n' "$marker"
+    } >> "$tmp"
+  fi
+  mv -- "$tmp" "$report"
+  printf 'Metadata saved: %s\n' "$report"
 }
 
 print_elapsed() {
@@ -362,6 +433,17 @@ prepare_metadata() {
   if [[ -n $local_time ]]; then
     opts+=("-XMP-exif:DateTimeOriginal=$local_time")
   fi
+  local key value
+  while IFS='=' read -r key value; do
+    case "$key" in
+      FOCAL_LENGTH) opts+=("-XMP-exif:FocalLength#=$value") ;;
+      FOCUS_DISTANCE) opts+=("-XMP-exif:SubjectDistance#=$value") ;;
+      # This standard field takes whole millimetres. The MKV and report
+      # keep the precise equivalent reported by the camera.
+      FOCAL_LENGTH_IN_35MM_FORMAT)
+        opts+=("-XMP-exif:FocalLengthIn35mmFormat#=$(LC_ALL=C awk -v v="$value" 'BEGIN {print int(v+0.5)}')") ;;
+    esac
+  done < "$lens_tags"
   exiftool "${opts[@]}" "$xmp"
 
   # Use a private FFmetadata file so GPS and serial numbers stay out
@@ -370,9 +452,15 @@ prepare_metadata() {
   if [[ -n $local_time ]]; then
     printf 'DATE_RECORDED=%s\n' "$local_time" >> "$manifest"
   fi
+  cat "$lens_tags" >> "$manifest"
   exiftool -a -n -s -t -XMP:all "$xmp" |
-    LC_ALL=C awk -F '\t' '
+    LC_ALL=C awk -F '\t' -v lens="$lens_tags" '
       BEGIN {
+        while ((getline line < lens)>0) {
+          split(line, parts, "=")
+          seen[parts[1]]=1
+        }
+        close(lens)
         key["Title"]="TITLE"
         key["Subject"]="KEYWORDS"
         key["Description"]="DESCRIPTION"
@@ -402,7 +490,7 @@ prepare_metadata() {
         key["GPSImgDirection"]="GPS_IMG_DIRECTION"
         key["GPSImgDirectionRef"]="GPS_IMG_DIRECTION_REF"
       }
-      ($1 in key) && NF >= 2 && !seen[$1]++ {
+      ($1 in key) && NF >= 2 && !seen[key[$1]]++ {
         value=substr($0, length($1)+2)
         gsub(/[\\=;#]/, "\\\\&", value)
         print key[$1] "=" value
@@ -412,7 +500,16 @@ prepare_metadata() {
 
 # Check the finished container before exposing its final filename.
 verify_metadata() {
-  local target=$1 actual
+  local target=$1 actual tag
+  if [[ -s $lens_tags ]]; then
+    ffprobe -v error -show_entries format_tags -of default=nw=1 "$target" > "$work_dir/check.tags"
+    while IFS= read -r tag; do
+      if ! grep -Fqx -- "TAG:$tag" "$work_dir/check.tags"; then
+        echo "ERROR: Missing or changed RTMD tag $tag" >&2
+        exit 1
+      fi
+    done < "$lens_tags"
+  fi
   if [[ -n $creation_time ]]; then
     actual=$(probe_creation_time "$target")
     if [[ -z $actual || $(date -u --date="$actual" +%FT%TZ) != "$creation_time" ]]; then
@@ -447,14 +544,22 @@ for video_file in ./*.mp4; do
   metadata_file="$output_dir/$base.metadata.txt"
   file_start=$SECONDS
 
+  if [[ -e $output_file || $reports_only == 1 ]] && [[ -s $metadata_file ]] &&
+      grep -Fxq "$marker" "$metadata_file"; then
+    printf 'Report already includes lens readings: %s\n' "$metadata_file"
+    continue
+  fi
+  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
+  prepare_lens "$video_file"
   save_report "$video_file" "$metadata_file"
+  if (( reports_only )); then cleanup; continue; fi
   if [[ -e $output_file ]]; then
+    cleanup
     printf 'Skipping existing file: %s\n\n' "$output_file"
     continue
   fi
 
   read_dates "$video_file"
-  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
   temporary_file="$work_dir/video.mkv"
   xmp="$work_dir/capture.xmp"
   manifest="$work_dir/tags.ffmeta"
