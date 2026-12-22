@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sort MP4 files and Sony M01.XML sidecars in the current directory.
+# Sort MP4 files and Sony M01.xml sidecars in the current directory.
 # Usage: bash sort_sony_videos.sh [--dry-run]
 set -euo pipefail
 shopt -s nullglob nocaseglob
@@ -26,9 +26,16 @@ skip_pair() {
 
 for video in ./*.mp4; do
     [[ -f $video && ! -L $video ]] || continue
-    xml="${video%.*}M01.XML"
+    # Glob only the extension. Keep the actual filename for moves and rollback.
+    stem=${video%.*}
+    matches=( "${stem}M01."[xX][mM][lL] )
+    case ${#matches[@]} in
+        0) skip_pair "missing ${stem}M01.xml or ${stem}M01.XML"; continue ;;
+        1) xml=${matches[0]} ;;
+        *) skip_pair "multiple XML sidecars for $stem"; continue ;;
+    esac
     if [[ ! -f $xml || -L $xml ]]; then
-        skip_pair "missing or unsafe $xml"
+        skip_pair "unsafe $xml"
         continue
     fi
     if ! fmt=$(ffprobe -v error -select_streams V:0 -show_entries stream=pix_fmt \
@@ -43,9 +50,14 @@ for video in ./*.mp4; do
     esac
     dst_video="$dir/${video##*/}"
     dst_xml="$dir/${xml##*/}"
-    if [[ -L $dir || ( -e $dir && ! -d $dir ) ||
-          -e $dst_video || -L $dst_video || -e $dst_xml || -L $dst_xml ]]; then
-        skip_pair "unsafe directory or existing destination in $dir"
+    if [[ -L $dir || ( -e $dir && ! -d $dir ) ]]; then
+        skip_pair "unsafe directory $dir"
+        continue
+    fi
+    # An existing sidecar with different capitalisation also blocks the move.
+    existing_xml=( "$dir/${stem##*/}M01."[xX][mM][lL] )
+    if [[ -e $dst_video || -L $dst_video ]] || (( ${#existing_xml[@]} )); then
+        skip_pair "existing destination in $dir"
         continue
     fi
     printf '%-14s %s + %s -> %s/\n' "$fmt" "$video" "$xml" "$dir"
