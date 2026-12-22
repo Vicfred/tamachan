@@ -2,14 +2,16 @@
 # encode_x265.sh  •  H.265 / HEVC with Opus in MKV
 #
 # Run in the recordings directory. Each lowercase .mp4 file produces
-# a video and a plain-text metadata report under compressed_x265/.
+# .mkv, .metadata.txt and .encode.txt files under compressed_x265/.
+# New MKVs carry the same encoder settings as a second attachment.
+# Missing settings are restored only from that attachment, never guessed.
 # Originals and existing encodes stay untouched. Missing reports are rebuilt.
 # GPS coordinates and camera and lens serial numbers are retained when present.
 #
 # Use --reports-only to backfill reports without starting any encodes.
 # Sony RTMD requires Python 3 and sony_rtmd.py beside this script or in
 # your home directory. SONY_RTMD can override the helper path.
-# Requires Bash, GNU coreutils, awk, FFmpeg, FFprobe and ExifTool.
+# Requires Bash, GNU coreutils, cmp, awk, FFmpeg, FFprobe and ExifTool.
 set -euo pipefail
 IFS=$'\n\t'
 shopt -s nullglob
@@ -533,6 +535,51 @@ verify_metadata() {
   fi
 }
 
+# Record the options passed to FFmpeg. Encoder-internal defaults can vary
+# between builds. Keep private paths and capture metadata out of this report.
+write_settings() {
+  local version
+  version=$(ffmpeg -version)
+  {
+    printf 'FFmpeg encoder settings v1\n'
+    printf '%s\n' "${version%%$'\n'*}"
+    printf 'Source average frame rate: %s fps\n' "$frame_rate"
+    printf 'GOP target: %s s (%s frames maximum)\n' "$gop_seconds" "$gop"
+    printf '\nVideo\n'
+    printf '%s %s\n' "${video_args[@]}"
+    printf '\nAudio (per mapped track, if present)\n'
+    printf '%s %s\n' "${audio_args[@]}"
+    printf '\nMapping and muxing\n'
+    printf '%s %s\n' "${map_args[@]}" "${mux_args[@]}"
+  } > "$settings"
+}
+
+# The script always places capture.xmp first and encode.txt second.
+extract_settings() {
+  ffmpeg -v error -nostdin -n -dump_attachment:t:1 "$2" -i "$1" \
+    -map 0:v:0 -c copy -t 0 -f null -
+}
+
+restore_settings() {
+  local name tmp
+  [[ ! -s $settings_file ]] || return 0
+  name=$(ffprobe -v error -select_streams t:1 -show_entries stream_tags=filename \
+    -of default=nw=1:nk=1 "$output_file") || return 0
+  if [[ $name != encode.txt ]]; then
+    printf 'No saved encoder settings in %s.\n' "$output_file"
+    return 0
+  fi
+  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
+  tmp="$work_dir/encode.txt"
+  if extract_settings "$output_file" "$tmp" && grep -Fxq 'FFmpeg encoder settings v1' "$tmp"; then
+    mv -- "$tmp" "$settings_file"
+    printf 'Settings restored: %s\n' "$settings_file"
+  else
+    printf 'WARNING: Could not restore settings from %s.\n' "$output_file" >&2
+  fi
+  cleanup
+}
+
 # ── Batch encoding ──────────────────────────────────────────────────────────
 
 # Process lowercase .mp4 files in this directory only.
@@ -542,7 +589,9 @@ for video_file in ./*.mp4; do
   base="${base%.mp4}"
   output_file="$output_dir/$base.mkv"
   metadata_file="$output_dir/$base.metadata.txt"
+  settings_file="$output_dir/$base.encode.txt"
   file_start=$SECONDS
+  if [[ -f $output_file ]]; then restore_settings; fi
 
   if [[ -e $output_file || $reports_only == 1 ]] && [[ -s $metadata_file ]] &&
       grep -Fxq "$marker" "$metadata_file"; then
@@ -590,31 +639,38 @@ for video_file in ./*.mp4; do
   # Map the first video and every audio track. Use the input time base
   # without forcing a frame rate, including for VFR and slow-motion clips.
   # The muxer can round timestamps to the output container's precision.
+  # Keep option/value pairs together for both the command and the report.
+  map_args=(-map 0:v:0 -map '0:a?')
+  video_args=(
+    -c:v "$video_codec" -crf "$crf" -preset "$preset"
+    -g "$gop" -pix_fmt "$pixel_format"
+    -fps_mode passthrough -enc_time_base:v demux
+  )
+  audio_args=(-c:a "$audio_codec" -b:a "$audio_bitrate" "${audio_opts[@]}")
+  mux_args=(-max_interleave_delta 0)
+  settings="$work_dir/encode.txt"
+  write_settings
+
   printf 'Encoding: %s\n' "$video_file"
   ffmpeg -hide_banner -nostdin -n -i "$video_file" \
     -f ffmetadata -i "$manifest" \
-    -map 0:v:0 \
-    -map '0:a?' \
-    "${file_metadata_opts[@]}" \
-    -c:v "$video_codec" \
-    -crf "$crf" \
-    -preset "$preset" \
-    -g "$gop" \
-    -pix_fmt "$pixel_format" \
-    -fps_mode passthrough \
-    -enc_time_base:v demux \
-    -max_interleave_delta 0 \
-    -c:a "$audio_codec" \
-    -b:a "$audio_bitrate" \
-    "${audio_opts[@]}" \
+    "${map_args[@]}" "${file_metadata_opts[@]}" \
+    "${video_args[@]}" "${mux_args[@]}" "${audio_args[@]}" \
     -attach "$xmp" \
     -metadata:s:t:0 mimetype=application/rdf+xml \
     -metadata:s:t:0 filename=capture.xmp \
+    -attach "$settings" \
+    -metadata:s:t:1 mimetype=text/plain \
+    -metadata:s:t:1 filename=encode.txt \
     "$temporary_file"
 
+  extract_settings "$temporary_file" "$work_dir/check.txt"
+  cmp -- "$settings" "$work_dir/check.txt"
   verify_metadata "$temporary_file"
   touch -m -r "$video_file" -- "$temporary_file"
   mv -- "$temporary_file" "$output_file"
+  mv -- "$settings" "$settings_file"
+  printf 'Settings saved: %s\n' "$settings_file"
   cleanup
 
   printf "Encoded '%s' -> '%s'\n" "$video_file" "$output_file"
