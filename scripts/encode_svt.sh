@@ -27,9 +27,33 @@ printf 'Video directory: %s\n' "$PWD"
 
 # ── Video ───────────────────────────────────────────────────────────────────
 
-# Lower CRF generally improves fidelity and increases file size.
-# Compare values within one encoder. A slower setting spends more time
-# searching for efficient ways to encode the same source.
+# SVT-AV1 quality and speed
+#
+# CRF (constant rate factor) sets the quality target. With -b:v 0 the
+# bitrate varies with the scene. Lower CRF usually keeps more detail
+# and produces larger files. Use whole numbers from 1 to 63 with this
+# script's FFmpeg -crf option. Zero leaves the encoder default in effect.
+#
+# Starting points for 10-bit 4:2:0 camera footage
+#   18-22   Prioritise fine detail. Start at 20 for high-quality copies.
+#   24-28   Try 26 or 28 to save space on longer event recordings.
+#   30-34   Try 30 for smaller copies. Check motion and fine textures.
+#
+# Presets trade encoding time for compression efficiency. Higher numbers
+# are faster. The effective upper limit depends on the SVT-AV1 build.
+#   0, 1, 2      Very slow. Reserve for short comparisons.
+#   3, 4, 5, 6   Start at 4 for efficiency or 6 for faster batches.
+#   7, 8, 9      Favour speed. Try 8 for previews.
+#   10, 11       Fast options for lower resolutions. Recent SVT-AV1
+#                builds cap random-access video at 9 for 4K and above.
+#   12, 13       Reserved for real-time mode in recent builds.
+#   -1           Research mode. Expect very slow encoding.
+#   -2           FFmpeg leaves preset selection to the library.
+#
+# Compare CRF 20, 24 and 28 on the same short clip at preset 4. Then
+# compare presets 4 and 6 at your chosen CRF. Check faces and moving
+# LED patterns at full size. CRF values are specific to each encoder.
+# Check the installed options with ffmpeg -hide_banner -h encoder=libsvtav1
 #
 # The keyframe interval is measured in frames. A two-second target gives
 # 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
@@ -39,7 +63,7 @@ crf=20
 preset=4
 gop_seconds=2
 
-# Lower preset numbers are slower. SVT-AV1 manages its own workers.
+# SVT-AV1 manages its own workers.
 
 # ── Pixel format and resolution ─────────────────────────────────────────────
 

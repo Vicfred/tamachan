@@ -27,9 +27,29 @@ printf 'Video directory: %s\n' "$PWD"
 
 # ── Video ───────────────────────────────────────────────────────────────────
 
-# Lower CRF generally improves fidelity and increases file size.
-# Compare values within one encoder. A slower setting spends more time
-# searching for efficient ways to encode the same source.
+# libaom AV1 quality and speed
+#
+# CRF (constant rate factor) sets the quality target. With -b:v 0 the
+# bitrate varies with the scene. Lower CRF usually keeps more detail
+# and produces larger files. Use whole numbers from 0 to 63.
+#
+# Starting points for 10-bit 4:2:2 camera footage
+#   20-24   Prioritise fine detail in hair, fabric and moving subjects.
+#   26-28   Try 28 first for event footage and compare 26 on busy scenes.
+#   30-34   Try 30 for smaller copies. Check shadows and fast movement.
+#
+# cpu_used controls how much time libaom spends searching for compression
+# options. Higher values are faster. Thread count is a separate setting.
+#   0, 1, 2   Very slow. Reserve for short comparisons.
+#   3, 4      Favour compression efficiency when time allows.
+#   5, 6      Practical for 4K batches. Start at 6 and compare 5.
+#   7, 8      FFmpeg accepts both. In the default good-quality mode
+#             libaom treats both as 6, so they offer no extra speed here.
+#
+# For a smaller file, try CRF 28, 30 and 32 on the same short clip at
+# cpu_used=6. Compare the results at full size before changing speed.
+# CRF values are specific to each encoder.
+# Check the installed options with ffmpeg -hide_banner -h encoder=libaom-av1
 #
 # The keyframe interval is measured in frames. A two-second target gives
 # 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
@@ -39,7 +59,7 @@ crf=28
 cpu_used=6
 gop_seconds=2
 
-# Lower cpu-used values are slower. Row-based workers share the frame.
+# Row-based workers share the frame.
 row_mt=1
 threads=8
 

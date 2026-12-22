@@ -27,9 +27,31 @@ printf 'Video directory: %s\n' "$PWD"
 
 # ── Video ───────────────────────────────────────────────────────────────────
 
-# Lower CRF generally improves fidelity and increases file size.
-# Compare values within one encoder. A slower setting spends more time
-# searching for efficient ways to encode the same source.
+# x265 HEVC quality and speed
+#
+# CRF (constant rate factor) sets the quality target. The bitrate varies
+# with the scene. Lower CRF usually keeps more detail and produces larger
+# files. x265 accepts 0 to 51, including fractional values such as 19.5.
+# CRF 0 still permits loss. x265 has a separate lossless mode.
+#
+# Starting points for 10-bit 4:2:0 camera footage
+#   16-18   Prioritise fine detail in hair, fabric and moving subjects.
+#   19-22   Start at 20 for a balance of detail and file size.
+#   23-26   Try 24 for smaller copies. Check shadows and fast movement.
+#
+# Presets from fastest to slowest
+#   ultrafast, superfast, veryfast, faster, fast,
+#   medium, slow, slower, veryslow, placebo
+#
+# Slower presets spend more time looking for efficient ways to encode
+# each frame. Try veryfast for previews, medium for quicker batches or
+# slow for finished copies. Test slower or veryslow on a short sample
+# before committing a whole batch. Placebo is rarely worth the extra time.
+#
+# Compare CRF 18, 20 and 24 on the same short clip at preset slow. Then
+# compare medium and slow at your chosen CRF. Check the picture, file
+# size and elapsed time. CRF values are specific to each encoder.
+# Check the installed options with ffmpeg -hide_banner -h encoder=libx265
 #
 # The keyframe interval is measured in frames. A two-second target gives
 # 48 frames at 24 fps, 60 at 30 fps, 120 at 60 fps and 240 at 120 fps.
@@ -38,9 +60,6 @@ video_codec="libx265"
 crf=20
 preset="slow"
 gop_seconds=2
-
-# Common presets in order of increasing encoding effort
-# fast, medium, slow, slower, veryslow
 
 # ── Pixel format and resolution ─────────────────────────────────────────────
 
