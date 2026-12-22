@@ -2,13 +2,19 @@
 # encode_svt.sh  •  AV1 via SVT-AV1 with Opus in MKV
 #
 # Run in the recordings directory. Each lowercase .mp4 file produces
-# .mkv, .metadata.txt and .encode.txt files under compressed_svt_av1/.
-# New MKVs carry the same encoder settings as a second attachment.
-# Missing settings are restored only from that attachment, never guessed.
-# Originals and existing encodes stay untouched. Missing reports are rebuilt.
-# GPS coordinates and camera and lens serial numbers are retained when present.
+# .mkv, .metadata.txt and .archive.txt files under compressed_svt_av1/.
+# The private archive combines the video description, dates, identifiers,
+# location, file sizes and original encoder settings. New reports are 0600.
+# The MKV still carries private capture tags and capture.xmp. Only the
+# second attachment (encode.txt) is restricted to encoder settings.
+# Keep both the original MP4 and any matching Sony XML for backfilling.
+# --reports-only fills missing reports without encoding. Existing archives
+# and legacy .encode.txt files are preserved. Move an archive aside to
+# regenerate it. Original processing time is only known on a fresh encode.
 #
-# Use --reports-only to backfill reports without starting any encodes.
+# Keep video_description.py beside this script or in your home directory.
+# VIDEO_DESCRIPTION overrides its path. The helper supplies optics(),
+# lens_summary() and describe() for the archive report.
 # Sony RTMD requires Python 3 and sony_rtmd.py beside this script or in
 # your home directory. SONY_RTMD can override the helper path.
 # Requires Bash, GNU coreutils, cmp, awk, FFmpeg, FFprobe and ExifTool.
@@ -88,7 +94,7 @@ output_dir="compressed_svt_av1"
 
 # ── Preflight and temporary files ───────────────────────────────────────────
 
-for tool in ffmpeg ffprobe exiftool; do
+for tool in ffmpeg ffprobe exiftool python3; do
   if ! command -v "$tool" >/dev/null; then
     printf 'ERROR: %s is required.\n' "$tool" >&2
     exit 1
@@ -131,6 +137,24 @@ case "$*" in
   '') ;;
   *) echo "Usage: $0 [--reports-only]" >&2; exit 2 ;;
 esac
+
+description=${VIDEO_DESCRIPTION:-"$script_dir/video_description.py"}
+if [[ ! -f $description && -z ${VIDEO_DESCRIPTION:-} ]]; then
+  description="$HOME/video_description.py"
+fi
+if [[ ! -f $description || ! -r $description ]]; then
+  printf 'ERROR: Cannot read video_description.py at %s\n' "$description" >&2
+  exit 1
+fi
+python3 -I -B -X utf8 - "$description" <<'PYHELPER'
+import runpy
+import sys
+
+api = runpy.run_path(sys.argv[1])
+for name in ("optics", "lens_summary", "describe"):
+    if not callable(api.get(name)):
+        sys.exit(f"ERROR: {sys.argv[1]} is missing {name}().")
+PYHELPER
 
 prepare_lens() {
   local source=$1 streams
@@ -196,6 +220,7 @@ save_report() {
       printf '%s\n' "$marker"
     } >> "$tmp"
   fi
+  chmod 600 -- "$tmp"
   mv -- "$tmp" "$report"
   printf 'Metadata saved: %s\n' "$report"
 }
@@ -277,7 +302,7 @@ local_from_utc() {
 # Keep the UTC instant and the local calendar date separate. MP4 header
 # dates have whole-second precision. Text tags can retain fractional seconds.
 read_dates() {
-  local source=$1 raw tags stamp zone instant epoch="" zulu="" time_source
+  local source=$1 raw tags stamp zone instant epoch="" zulu=""
   local pattern='^([0-9]{4})[:-]([0-9]{2})[:-]([0-9]{2})[T ]'
   pattern+='([0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})$'
   creation_time=""
@@ -542,7 +567,9 @@ write_settings() {
   {
     printf 'FFmpeg encoder settings v1\n'
     printf '%s\n' "${version%%$'\n'*}"
-    printf 'Source average frame rate: %s fps\n' "$frame_rate"
+    printf 'Source average frame rate: %s fps (%s fps)\n' \
+      "$frame_rate" \
+      "$(LC_ALL=C awk -F/ '{printf "%.3f", $1/$2}' <<< "$frame_rate")"
     printf 'GOP target: %s s (%s frames maximum)\n' "$gop_seconds" "$gop"
     printf '\nVideo\n'
     printf '%s %s\n' "${video_args[@]}"
@@ -559,24 +586,200 @@ extract_settings() {
     -map 0:v:0 -c copy -t 0 -f null -
 }
 
-restore_settings() {
-  local name tmp
-  [[ ! -s $settings_file ]] || return 0
+# The private report stays outside the MKV. Reuse the description helper's
+# formatting and the saved RTMD table, including changes during the shot.
+write_archive() {
+  local options=$1 origin=$2 elapsed=${3:-}
+  local tmp="$work_dir/archive.txt"
+  (
+    umask 077
+    python3 -I -B -X utf8 - "$description" "$video_file" "$metadata_file" \
+      "$output_file" "$options" "$origin" "$creation_time" "$local_time" \
+      "$time_source" "$elapsed" > "$tmp" <<'PYARCHIVE'
+import json
+import runpy
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+helper, src, raw, dest, settings, origin, utc, local, time_source, elapsed = sys.argv[1:]
+source, output = Path(src).absolute(), Path(dest).absolute()
+api = runpy.run_path(helper)
+
+
+def probe(path):
+    command = ["ffprobe", "-v", "error", "-show_streams", "-show_format",
+               "-of", "json", str(path)]
+    return json.loads(subprocess.check_output(command))
+
+
+def private_tags(path):
+    # Read as text to keep leading zeroes in identifiers. Prefer the
+    # source, then the Sony XML, then the saved container tags.
+    fields = """
+        SerialNumber CameraSerialNumber BodySerialNumber InternalSerialNumber
+        DeviceSerialNo LensSerialNumber LensSerialNo FirmwareVersion
+        CameraOwnerName OwnerName Creator Artist Copyright Rights
+        GPSLatitude GPSLongitude GPSLatitudeRef GPSLongitudeRef GPSAltitude
+        GPSAltitudeRef GPSDateTime GPSCoordinates GPSMapDatum GPSHPositioningError
+        GPSImgDirection GPSImgDirectionRef TargetMaterialUmidRef
+    """.split()
+    command = ["exiftool", "-api", "LargeFileSupport=1", "-n", "-s", "-t"]
+    command += ["-" + field for field in fields]
+    data = subprocess.check_output(command + [str(path)], text=True, errors="replace")
+    values = {}
+    for line in data.splitlines():
+        key, _, value = line.partition("\t")
+        if value.strip():
+            values.setdefault(key, value.strip())
+    for suffix in ("M01.XML", "M01.xml", "m01.xml", ".XML", ".xml"):
+        xml = path.with_name(path.stem + suffix)
+        if not xml.is_file():
+            continue
+        try:
+            root = ET.parse(xml)
+        except ET.ParseError:
+            print(f"WARNING: Could not parse {xml.name}.", file=sys.stderr)
+            break
+        for node in root.iter():
+            name = node.tag.split("}")[-1]
+            if name in ("Device", "Lens"):
+                serial = node.get("serialNo") or node.get("serialNumber")
+                if serial:
+                    values.setdefault(name + "SerialNo", serial)
+            if name in ("GPS", "Gps", "Location", "GPSPosition"):
+                for key, val in node.attrib.items():
+                    label = "GPS" + key[0].upper() + key[1:]
+                    if label in fields and val.strip():
+                        values.setdefault(label, val.strip())
+            if name == "TargetMaterial" and node.get("umidRef"):
+                values.setdefault("TargetMaterialUmidRef", node.get("umidRef"))
+        break
+    return values
+
+
+def first(*keys):
+    return next((values[k] for k in keys if values.get(k)), "")
+
+
+def field(label, value):
+    if value:
+        print(f"{label}: {value}")
+
+
+def signed(number, ref):
+    if number and ref.upper() in ("S", "W", "1", "SOUTH", "WEST", "BELOW SEA LEVEL"):
+        return "-" + number.lstrip("+-")
+    return number
+
+
+def media(path, info, tags=None, summary=None):
+    print("File:", path.name)
+    print(f"Size: {path.stat().st_size:,} bytes")
+    fmt = info["format"]
+    if fmt.get("duration"):
+        print(f"Duration: {float(fmt['duration']):.3f} s")
+    if fmt.get("bit_rate"):
+        print(f"Overall bitrate: {int(fmt['bit_rate']) / 1e6:.3f} Mbps")
+    api["describe"](tags or {}, info["streams"], summary)
+    video = next(s for s in info["streams"] if s["codec_type"] == "video"
+                 and not s.get("disposition", {}).get("attached_pic"))
+    field("Pixel format", video.get("pix_fmt"))
+    field("Frames", video.get("nb_frames"))
+
+
+original, encoded = probe(source), probe(output)
+container = {k.upper(): v for k, v in encoded["format"].get("tags", {}).items()}
+values = private_tags(source)
+values.update(container)
+try:
+    optics = api["optics"](source)
+except ET.ParseError:
+    optics = {}
+for key, fallback in (("DeviceModelName", "MODEL"), ("LensModelName", "LENS_MODEL"),
+                      ("WhiteBalance", "WHITE_BALANCE")):
+    if not optics.get(key) and container.get(fallback):
+        optics[key] = container[fallback]
+with open(raw, encoding="utf-8", errors="replace") as report:
+    summary = api["lens_summary"](report, report=True)
+
+print("Private video archive v1")
+print("May contain identifying information and precise location data.")
+print("\nRecording")
+field("Recorded locally", f"{local} ({time_source})" if local else first("DATE_RECORDED"))
+field("Recorded in UTC", utc or first("CREATION_TIME"))
+field("Camera model", optics.get("DeviceModelName"))
+timecode = next((s["tags"]["timecode"] for s in original["streams"]
+                 if s.get("tags", {}).get("timecode")), "")
+field("Source timecode", timecode)
+print("Full metadata:", Path(raw).name)
+media(source, original, optics, summary)
+if not optics.get("changes"):
+    field("Aperture", "f/" + first("F_NUMBER") if first("F_NUMBER") else "")
+    field("Exposure time", first("EXPOSURE_TIME") + " s" if first("EXPOSURE_TIME") else "")
+    field("ISO", first("ISO"))
+
+print("\nPrivate identifiers")
+print("Camera serial:", first("SerialNumber", "CameraSerialNumber", "BodySerialNumber",
+                              "DeviceSerialNo", "CAMERA_SERIAL_NUMBER") or "unavailable")
+print("Lens serial:", first("LensSerialNumber", "LensSerialNo", "LENS_SERIAL_NUMBER") or "unavailable")
+field("Internal serial", first("InternalSerialNumber"))
+field("Firmware", first("FirmwareVersion"))
+field("Clip UMID", first("TargetMaterialUmidRef"))
+field("Camera owner", first("CameraOwnerName", "OwnerName"))
+field("Creator", first("Creator", "Artist", "ARTIST"))
+field("Copyright", first("Copyright", "Rights", "COPYRIGHT"))
+
+print("\nGPS")
+lat = signed(first("GPSLatitude", "GPS_LATITUDE"), first("GPSLatitudeRef"))
+lon = signed(first("GPSLongitude", "GPS_LONGITUDE"), first("GPSLongitudeRef"))
+if lat and lon:
+    print(f"Coordinates (latitude, longitude): {lat}, {lon}")
+else:
+    print("Coordinates:", first("GPSCoordinates") or "unavailable")
+alt = signed(first("GPSAltitude", "GPS_ALTITUDE"), first("GPSAltitudeRef", "GPS_ALTITUDE_REF"))
+field("Altitude", alt + " m" if alt else "")
+field("GPS time", first("GPSDateTime", "GPS_DATE_TIME"))
+field("Map datum", first("GPSMapDatum"))
+field("Horizontal error (m)", first("GPSHPositioningError"))
+field("Direction (degrees)", first("GPSImgDirection", "GPS_IMG_DIRECTION"))
+field("Direction reference", first("GPSImgDirectionRef", "GPS_IMG_DIRECTION_REF"))
+
+print("\nEncoded copy")
+media(output, encoded)
+ratio = output.stat().st_size / source.stat().st_size
+change = f"{1 - ratio:.2%} saved" if ratio <= 1 else f"{ratio - 1:.2%} larger"
+print(f"Size relative to source: {ratio:.2%} ({change})")
+if elapsed:
+    hours, rem = divmod(int(elapsed), 3600)
+    print(f"Processing time before report: {hours:02}:{rem // 60:02}:{rem % 60:02}")
+
+print("\nEncoder settings source:", origin)
+if settings:
+    print()
+    print(Path(settings).read_text(encoding="utf-8"), end="")
+PYARCHIVE
+  )
+  chmod 600 -- "$tmp"
+  mv -T -- "$tmp" "$archive_file"
+  printf 'Private archive saved: %s\n' "$archive_file"
+}
+
+# Prefer the verified MKV attachment. Keep older sidecars intact and
+# never infer historical settings from the current script configuration.
+backfill_archive() {
+  local name tmp="$work_dir/encode.txt" legacy="$output_dir/$base.encode.txt"
   name=$(ffprobe -v error -select_streams t:1 -show_entries stream_tags=filename \
-    -of default=nw=1:nk=1 "$output_file") || return 0
-  if [[ $name != encode.txt ]]; then
-    printf 'No saved encoder settings in %s.\n' "$output_file"
-    return 0
-  fi
-  work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
-  tmp="$work_dir/encode.txt"
-  if extract_settings "$output_file" "$tmp" && grep -Fxq 'FFmpeg encoder settings v1' "$tmp"; then
-    mv -- "$tmp" "$settings_file"
-    printf 'Settings restored: %s\n' "$settings_file"
+    -of default=nw=1:nk=1 "$output_file")
+  if [[ $name == encode.txt ]] && extract_settings "$output_file" "$tmp" &&
+      grep -Fxq 'FFmpeg encoder settings v1' "$tmp"; then
+    write_archive "$tmp" 'MKV attachment (encode.txt)'
+  elif [[ -f $legacy && ! -L $legacy ]] && grep -Fxq 'FFmpeg encoder settings v1' "$legacy"; then
+    write_archive "$legacy" "legacy sidecar ($base.encode.txt)"
   else
-    printf 'WARNING: Could not restore settings from %s.\n' "$output_file" >&2
+    write_archive '' 'unavailable'
   fi
-  cleanup
 }
 
 # ── Batch encoding ──────────────────────────────────────────────────────────
@@ -588,22 +791,31 @@ for video_file in ./*.mp4; do
   base="${base%.mp4}"
   output_file="$output_dir/$base.mkv"
   metadata_file="$output_dir/$base.metadata.txt"
-  settings_file="$output_dir/$base.encode.txt"
+  archive_file="$output_dir/$base.archive.txt"
   file_start=$SECONDS
-  if [[ -f $output_file ]]; then restore_settings; fi
-
-  if [[ -e $output_file || $reports_only == 1 ]] && [[ -s $metadata_file ]] &&
-      grep -Fxq "$marker" "$metadata_file"; then
-    printf 'Report already includes lens readings: %s\n' "$metadata_file"
-    continue
-  fi
   work_dir=$(mktemp -d "$output_dir/.encode.XXXXXXXX")
-  prepare_lens "$video_file"
-  save_report "$video_file" "$metadata_file"
-  if (( reports_only )); then cleanup; continue; fi
-  if [[ -e $output_file ]]; then
+  if [[ ! -e $output_file && $reports_only == 0 ]]; then
+    if [[ -e $archive_file || -L $archive_file ]]; then
+      printf 'Skipping %s because an archive already exists without its MKV.\n' "$video_file" >&2
+      cleanup
+      continue
+    fi
+    prepare_lens "$video_file"
+    save_report "$video_file" "$metadata_file"
+  else
+    if [[ ! -s $metadata_file ]] || ! grep -Fxq "$marker" "$metadata_file"; then
+      prepare_lens "$video_file"
+      save_report "$video_file" "$metadata_file"
+    fi
+    if [[ -f $output_file && ! -s $archive_file && ! -L $archive_file ]]; then
+      read_dates "$video_file"
+      backfill_archive
+    elif [[ -f $output_file ]]; then
+      printf 'Skipping existing archive: %s\n' "$archive_file"
+    else
+      printf 'No MKV for %s. Only the raw metadata report is available.\n' "$video_file"
+    fi
     cleanup
-    printf 'Skipping existing file: %s\n\n' "$output_file"
     continue
   fi
 
@@ -668,8 +880,7 @@ for video_file in ./*.mp4; do
   verify_metadata "$temporary_file"
   touch -m -r "$video_file" -- "$temporary_file"
   mv -- "$temporary_file" "$output_file"
-  mv -- "$settings" "$settings_file"
-  printf 'Settings saved: %s\n' "$settings_file"
+  write_archive "$settings" 'verified MKV attachment (encode.txt)' "$((SECONDS - file_start))"
   cleanup
 
   printf "Encoded '%s' -> '%s'\n" "$video_file" "$output_file"
